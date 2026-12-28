@@ -8,15 +8,18 @@ import logging
 from datetime import datetime
 from contextlib import asynccontextmanager
 from typing import Optional, List
+from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import select, func, desc
+from pydantic import BaseModel
+from sqlalchemy import select, delete, func, desc
 
-from app.database import get_engine, get_session_factory, Base, get_db_session, init_db, close_db
-from app.models import VulnerabilityScan, ScanStatus, ComplianceStatus
+from app.config import settings
+from app.database import get_db_session, init_db, close_db
+from app.models import ScanAuditLog, ScanStatus, VulnerabilityDetail, VulnerabilityScan
+from app.schemas import ScanRequest
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -26,14 +29,6 @@ logger = logging.getLogger("app.main")
 # =============================================================================
 # Pydantic Models
 # =============================================================================
-
-class ScanRequest(BaseModel):
-    """Request model for initiating a scan"""
-    image_name: str = Field(..., min_length=1, max_length=255)
-    image_tag: str = Field(default="latest", max_length=128)
-    registry: str = Field(default="docker.io", max_length=255)
-    force_rescan: bool = Field(default=False)
-
 
 class ScanResponse(BaseModel):
     """Response model for scan results"""
@@ -54,6 +49,9 @@ class ScanResponse(BaseModel):
     error_message: Optional[str] = None
     created_at: datetime
     completed_at: Optional[datetime] = None
+    image_digest: Optional[str] = None
+    worker_id: Optional[str] = None
+    trivy_version: Optional[str] = None
     raw_report: Optional[dict] = None
 
     class Config:
@@ -99,7 +97,9 @@ async def lifespan(app: FastAPI):
         await init_db()
         logger.info("Database initialized successfully")
     except Exception as e:
+        # Without its tables the API cannot work, so do not start as "healthy"
         logger.error(f"Failed to initialize database: {e}")
+        raise
     
     yield
     
@@ -122,8 +122,8 @@ app = FastAPI(
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=settings.cors_origins,
+    allow_credentials=False,  # the API uses no cookies
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -215,7 +215,7 @@ async def create_scan(
 async def list_scans(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    status: Optional[str] = None,
+    status: Optional[ScanStatus] = None,
     image_name: Optional[str] = None,
 ):
     """
@@ -265,6 +265,9 @@ async def list_scans(
                     error_message=s.error_message,
                     created_at=s.created_at,
                     completed_at=s.completed_at,
+                    image_digest=s.image_digest,
+                    worker_id=s.worker_id,
+                    trivy_version=s.trivy_version,
                 )
                 for s in scans
             ],
@@ -276,7 +279,7 @@ async def list_scans(
 
 
 @app.get("/api/v1/scans/{scan_id}", response_model=ScanResponse)
-async def get_scan(scan_id: str):
+async def get_scan(scan_id: UUID):
     """
     Get detailed scan results by ID.
     """
@@ -307,12 +310,15 @@ async def get_scan(scan_id: str):
             error_message=scan.error_message,
             created_at=scan.created_at,
             completed_at=scan.completed_at,
+            image_digest=scan.image_digest,
+            worker_id=scan.worker_id,
+            trivy_version=scan.trivy_version,
             raw_report=scan.raw_report,
         )
 
 
 @app.delete("/api/v1/scans/{scan_id}")
-async def delete_scan(scan_id: str):
+async def delete_scan(scan_id: UUID):
     """
     Delete a scan and all its related data from the database.
     """
@@ -326,29 +332,13 @@ async def delete_scan(scan_id: str):
         if not scan:
             raise HTTPException(status_code=404, detail="Scan not found")
         
-        # Delete related audit logs first (if any)
-        try:
-            from app.models import ScanAuditLog
-            await session.execute(
-                select(ScanAuditLog).where(ScanAuditLog.scan_id == scan_id)
-            )
-            # Delete audit logs
-            from sqlalchemy import delete
-            await session.execute(
-                delete(ScanAuditLog).where(ScanAuditLog.scan_id == scan_id)
-            )
-        except Exception as e:
-            logger.warning(f"Could not delete audit logs for scan {scan_id}: {e}")
-        
-        # Delete related vulnerability details (if any)
-        try:
-            from app.models import VulnerabilityDetail
-            from sqlalchemy import delete
-            await session.execute(
-                delete(VulnerabilityDetail).where(VulnerabilityDetail.scan_id == scan_id)
-            )
-        except Exception as e:
-            logger.warning(f"Could not delete vulnerability details for scan {scan_id}: {e}")
+        # Delete the related rows first
+        await session.execute(
+            delete(ScanAuditLog).where(ScanAuditLog.scan_id == scan_id)
+        )
+        await session.execute(
+            delete(VulnerabilityDetail).where(VulnerabilityDetail.scan_id == scan_id)
+        )
         
         # Delete the scan
         await session.delete(scan)
@@ -356,7 +346,7 @@ async def delete_scan(scan_id: str):
         
         logger.info(f"Deleted scan {scan_id} and related data")
         
-        return {"message": "Scan deleted successfully", "id": scan_id}
+        return {"message": "Scan deleted successfully", "id": str(scan_id)}
 
 
 @app.get("/api/v1/dashboard/stats", response_model=DashboardStats)

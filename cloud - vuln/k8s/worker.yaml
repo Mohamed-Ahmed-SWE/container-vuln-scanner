@@ -111,7 +111,7 @@ spec:
         
         # Pre-download Trivy vulnerability database
         - name: trivy-db-download
-          image: aquasec/trivy:latest
+          image: ghcr.io/aquasecurity/trivy:0.77.0
           command:
             - /bin/sh
             - -c

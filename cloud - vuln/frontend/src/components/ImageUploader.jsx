@@ -15,7 +15,7 @@ import {
  * ImageUploader - Upload Docker images or Dockerfiles for scanning
  * Supports:
  * - Docker image tarballs (.tar, .tar.gz)
- * - Dockerfiles (to build and scan)
+ * - Dockerfiles (checked for misconfigurations, not built)
  */
 
 const ImageUploader = ({ onUploadComplete, onClose }) => {
@@ -27,7 +27,7 @@ const ImageUploader = ({ onUploadComplete, onClose }) => {
   const [uploadType, setUploadType] = useState('tarball'); // 'tarball' or 'dockerfile'
   const fileInputRef = useRef(null);
 
-  const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+  const API_URL = import.meta.env.VITE_API_URL || '';
 
   const handleDrag = (e) => {
     e.preventDefault();
@@ -207,8 +207,8 @@ const ImageUploader = ({ onUploadComplete, onClose }) => {
                 </>
               ) : (
                 <>
-                  <p className="font-medium text-white mb-1">Upload a Dockerfile to build and scan:</p>
-                  <p>The image will be built in an isolated environment and scanned for vulnerabilities.</p>
+                  <p className="font-medium text-white mb-1">Upload a Dockerfile to check:</p>
+                  <p>Trivy checks the file for misconfigurations. The image is not built.</p>
                 </>
               )}
             </div>

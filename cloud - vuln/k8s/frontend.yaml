@@ -39,6 +39,9 @@ data:
             add_header Cache-Control "public, immutable";
         }
         
+        # Image uploads can be up to 2 GB (nginx allows only 1 MB by default)
+        client_max_body_size 2g;
+        
         # API proxy - forward /api requests to backend service
         location /api/ {
             proxy_pass http://vulnscan-api:80/api/;

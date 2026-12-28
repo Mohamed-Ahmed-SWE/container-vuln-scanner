@@ -1,58 +1,33 @@
 """
-API Integration Tests
-=====================
-Tests for the FastAPI endpoints with idempotency logic.
+API Tests
+=========
+The real FastAPI app on an in-memory SQLite database. Trivy is not started.
 """
 
-import pytest
-from datetime import datetime, timedelta, timezone
+import io
+import tarfile
+from pathlib import Path
 from uuid import uuid4
 
-from httpx import AsyncClient, ASGITransport
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
-from sqlalchemy.pool import NullPool
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.pool import StaticPool
 
-from app.main import app, get_scan_service
-from app.database import Base, get_db
-from app.models import VulnerabilityScan, ScanStatus
-from app.services import ScanService
-
-
-# =============================================================================
-# TEST DATABASE SETUP
-# =============================================================================
-
-# Use SQLite for tests (in-memory)
-TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
-
-test_engine = create_async_engine(
-    TEST_DATABASE_URL,
-    poolclass=NullPool,
-    echo=False,
-)
-
-TestSessionLocal = async_sessionmaker(
-    bind=test_engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-)
+from app import database
+from app.database import Base
+from app.main import app
+from app.models import ScanAuditLog, ScanStatus, VulnerabilityScan
+from app.routes import upload
 
 
-async def override_get_db():
-    """Override database dependency for tests."""
-    async with TestSessionLocal() as session:
-        yield session
-
-
-async def override_get_scan_service():
-    """Override service dependency for tests."""
-    async with TestSessionLocal() as session:
-        yield ScanService(session)
-
-
-# Apply overrides
-app.dependency_overrides[get_db] = override_get_db
-app.dependency_overrides[get_scan_service] = override_get_scan_service
+@compiles(JSONB, "sqlite")
+def _jsonb_on_sqlite(element, compiler, **kw):
+    """SQLite has no JSONB type."""
+    return "JSON"
 
 
 # =============================================================================
@@ -60,367 +35,240 @@ app.dependency_overrides[get_scan_service] = override_get_scan_service
 # =============================================================================
 
 @pytest.fixture(autouse=True)
-async def setup_database():
-    """Create tables before each test, drop after."""
-    async with test_engine.begin() as conn:
+async def session_factory(monkeypatch):
+    """A new empty database for each test."""
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    yield
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+    factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    monkeypatch.setattr(database, "_async_session_factory", factory)
+    yield factory
+    await engine.dispose()
 
 
 @pytest.fixture
 async def client():
-    """Async HTTP client for testing."""
-    transport = ASGITransport(app=app)
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
 
 
 @pytest.fixture
-async def db_session():
-    """Direct database session for test setup."""
-    async with TestSessionLocal() as session:
-        yield session
+def add_scan(session_factory):
+    async def _add(**values) -> VulnerabilityScan:
+        scan = VulnerabilityScan(**{"image_name": "alpine", "image_tag": "3.10", **values})
+        async with session_factory() as session:
+            session.add(scan)
+            await session.commit()
+        return scan
+    return _add
+
+
+@pytest.fixture
+def uploads(monkeypatch, tmp_path):
+    """Uploads go to a test folder and the Trivy job is only recorded."""
+    jobs = []
+
+    async def fake_job(**kwargs):
+        jobs.append(kwargs)
+
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    monkeypatch.setattr(upload, "UPLOAD_DIR", folder)
+    monkeypatch.setattr(upload, "process_uploaded_scan", fake_job)
+    return folder, jobs
+
+
+def tar_bytes() -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        info = tarfile.TarInfo("manifest.json")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"[]"))
+    return buffer.getvalue()
 
 
 # =============================================================================
-# HEALTH CHECK TESTS
+# HEALTH AND HEADERS
 # =============================================================================
 
-@pytest.mark.asyncio
-async def test_health_check(client: AsyncClient):
-    """Test basic health endpoint."""
+async def test_health_check(client):
     response = await client.get("/health")
     assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "healthy"
-    assert "version" in data
-
-
-@pytest.mark.asyncio
-async def test_liveness_check(client: AsyncClient):
-    """Test Kubernetes liveness probe endpoint."""
-    response = await client.get("/health/live")
-    assert response.status_code == 200
-    assert response.json()["status"] == "alive"
-
-
-# =============================================================================
-# SCAN SUBMISSION TESTS
-# =============================================================================
-
-@pytest.mark.asyncio
-async def test_submit_scan_new_image(client: AsyncClient):
-    """Test submitting a scan for a new image."""
-    response = await client.post(
-        "/api/v1/scan",
-        json={
-            "image_name": "nginx",
-            "image_tag": "latest",
-            "registry": "docker.io",
-            "force_rescan": False,
-        },
-    )
-    
-    # Should return 202 Accepted for new scan
-    assert response.status_code == 202
-    data = response.json()
-    
-    assert "id" in data
-    assert data["full_image"] == "nginx:latest"
-    assert data["cache_hit"] is False
-    assert data["status"] == "pending"
-    assert data["message"] == "Scan queued successfully"
-    
-    # Verify X-Cache header
-    assert response.headers.get("X-Cache") == "MISS"
-
-
-@pytest.mark.asyncio
-async def test_submit_scan_idempotency_cache_miss(client: AsyncClient):
-    """Test that duplicate requests within TTL return cached result."""
-    # First request - creates new scan
-    response1 = await client.post(
-        "/api/v1/scan",
-        json={"image_name": "python", "image_tag": "3.11"},
-    )
-    assert response1.status_code == 202
-    scan_id_1 = response1.json()["id"]
-    
-    # Second request - should NOT be a cache hit because first scan is still PENDING
-    # (idempotency only returns cached COMPLETED scans)
-    response2 = await client.post(
-        "/api/v1/scan",
-        json={"image_name": "python", "image_tag": "3.11"},
-    )
-    
-    # Since first scan is still PENDING (not COMPLETED), we get the in-progress scan
-    assert response2.status_code == 202
-    data2 = response2.json()
-    
-    # Should return the same scan ID (in-progress detection)
-    assert data2["id"] == scan_id_1
-    assert data2["cache_hit"] is False
-
-
-@pytest.mark.asyncio
-async def test_submit_scan_idempotency_cache_hit(client: AsyncClient, db_session: AsyncSession):
-    """Test that completed scans return cached result."""
-    # Pre-create a COMPLETED scan in the database
-    existing_scan = VulnerabilityScan(
-        image_name="redis",
-        image_tag="7.0",
-        registry="docker.io",
-        status=ScanStatus.completed,
-        risk_score=50,
-        critical_count=0,
-        high_count=1,
-        is_compliant=False,
-    )
-    db_session.add(existing_scan)
-    await db_session.commit()
-    await db_session.refresh(existing_scan)
-    
-    # Request scan for same image - should return cached
-    response = await client.post(
-        "/api/v1/scan",
-        json={"image_name": "redis", "image_tag": "7.0"},
-    )
-    
-    assert response.status_code == 200  # 200 for cache hit
-    data = response.json()
-    
-    assert data["cache_hit"] is True
-    assert data["id"] == str(existing_scan.id)
-    assert data["message"] == "Returning cached scan result"
-    
-    # Verify X-Cache header indicates HIT
-    assert response.headers.get("X-Cache") == "HIT"
-
-
-@pytest.mark.asyncio
-async def test_submit_scan_force_rescan(client: AsyncClient, db_session: AsyncSession):
-    """Test that force_rescan bypasses cache."""
-    # Pre-create a COMPLETED scan
-    existing_scan = VulnerabilityScan(
-        image_name="alpine",
-        image_tag="3.18",
-        registry="docker.io",
-        status=ScanStatus.completed,
-    )
-    db_session.add(existing_scan)
-    await db_session.commit()
-    await db_session.refresh(existing_scan)
-    
-    # Request with force_rescan=True
-    response = await client.post(
-        "/api/v1/scan",
-        json={
-            "image_name": "alpine",
-            "image_tag": "3.18",
-            "force_rescan": True,
-        },
-    )
-    
-    assert response.status_code == 202  # New scan created
-    data = response.json()
-    
-    assert data["cache_hit"] is False
-    assert data["id"] != str(existing_scan.id)  # Different scan ID
-    
-    # Verify X-Cache header indicates BYPASS (force_rescan=True)
-    assert response.headers.get("X-Cache") == "BYPASS"
-
-
-@pytest.mark.asyncio
-async def test_submit_scan_validation_error(client: AsyncClient):
-    """Test validation error for invalid image name."""
-    response = await client.post(
-        "/api/v1/scan",
-        json={"image_name": "INVALID--IMAGE"},  # Invalid format
-    )
-    
-    assert response.status_code == 422
-    data = response.json()
-    assert data["error"]["code"] == "VALIDATION_ERROR"
-
-
-# =============================================================================
-# SCAN RETRIEVAL TESTS
-# =============================================================================
-
-@pytest.mark.asyncio
-async def test_get_scan_by_id(client: AsyncClient, db_session: AsyncSession):
-    """Test retrieving a scan by ID."""
-    # Create a scan
-    scan = VulnerabilityScan(
-        image_name="ubuntu",
-        image_tag="22.04",
-        registry="docker.io",
-        status=ScanStatus.completed,
-        risk_score=150,
-        critical_count=1,
-        high_count=2,
-        medium_count=5,
-        total_vulnerabilities=8,
-        is_compliant=False,
-    )
-    db_session.add(scan)
-    await db_session.commit()
-    await db_session.refresh(scan)
-    
-    # Retrieve it
-    response = await client.get(f"/api/v1/scan/{scan.id}")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert data["id"] == str(scan.id)
-    assert data["image_name"] == "ubuntu"
-    assert data["vulnerability_counts"]["critical"] == 1
-    assert data["risk_assessment"]["risk_score"] == 150
-    assert data["risk_assessment"]["is_compliant"] is False
-
-
-@pytest.mark.asyncio
-async def test_get_scan_not_found(client: AsyncClient):
-    """Test 404 for non-existent scan."""
-    fake_id = uuid4()
-    response = await client.get(f"/api/v1/scan/{fake_id}")
-    
-    assert response.status_code == 404
-    data = response.json()
-    assert data["error"]["code"] == "SCAN_NOT_FOUND"
-
-
-@pytest.mark.asyncio
-async def test_get_scan_status(client: AsyncClient, db_session: AsyncSession):
-    """Test lightweight status endpoint."""
-    scan = VulnerabilityScan(
-        image_name="postgres",
-        image_tag="15",
-        registry="docker.io",
-        status=ScanStatus.scanning,
-    )
-    db_session.add(scan)
-    await db_session.commit()
-    await db_session.refresh(scan)
-    
-    response = await client.get(f"/api/v1/scan/{scan.id}/status")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert data["status"] == "scanning"
-    assert data["progress"] == 50
-    assert data["is_terminal"] is False
-
-
-# =============================================================================
-# LIST SCANS TESTS
-# =============================================================================
-
-@pytest.mark.asyncio
-async def test_list_scans_empty(client: AsyncClient):
-    """Test listing scans when database is empty."""
-    response = await client.get("/api/v1/scans")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert data["items"] == []
-    assert data["pagination"]["total"] == 0
-
-
-@pytest.mark.asyncio
-async def test_list_scans_with_data(client: AsyncClient, db_session: AsyncSession):
-    """Test listing scans with pagination."""
-    # Create multiple scans
-    for i in range(5):
-        scan = VulnerabilityScan(
-            image_name=f"image{i}",
-            image_tag="latest",
-            registry="docker.io",
-            status=ScanStatus.completed,
-            risk_score=i * 10,
-        )
-        db_session.add(scan)
-    await db_session.commit()
-    
-    response = await client.get("/api/v1/scans?page=1&page_size=3")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert len(data["items"]) == 3
-    assert data["pagination"]["total"] == 5
-    assert data["pagination"]["has_next"] is True
-
-
-# =============================================================================
-# DASHBOARD TESTS
-# =============================================================================
-
-@pytest.mark.asyncio
-async def test_dashboard_stats(client: AsyncClient, db_session: AsyncSession):
-    """Test dashboard statistics endpoint."""
-    # Create some scans with different statuses
-    scans = [
-        VulnerabilityScan(
-            image_name="app1", image_tag="v1", registry="docker.io",
-            status=ScanStatus.completed, is_compliant=True, risk_score=0,
-        ),
-        VulnerabilityScan(
-            image_name="app2", image_tag="v1", registry="docker.io",
-            status=ScanStatus.completed, is_compliant=False, risk_score=150,
-            critical_count=1,
-        ),
-        VulnerabilityScan(
-            image_name="app3", image_tag="v1", registry="docker.io",
-            status=ScanStatus.failed,
-        ),
-        VulnerabilityScan(
-            image_name="app4", image_tag="v1", registry="docker.io",
-            status=ScanStatus.pending,
-        ),
-    ]
-    for scan in scans:
-        db_session.add(scan)
-    await db_session.commit()
-    
-    response = await client.get("/api/v1/dashboard/stats")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert data["total_scans"] == 4
-    assert data["completed_scans"] == 2
-    assert data["failed_scans"] == 1
-    assert data["pending_scans"] == 1
-    assert data["compliant_images"] == 1
-    assert data["non_compliant_images"] == 1
-
-
-# =============================================================================
-# ERROR HANDLING TESTS
-# =============================================================================
-
-@pytest.mark.asyncio
-async def test_request_id_header(client: AsyncClient):
-    """Test that request ID is returned in response headers."""
-    response = await client.get("/health")
-    
+    assert response.json()["status"] == "healthy"
     assert "X-Request-ID" in response.headers
 
 
-@pytest.mark.asyncio
-async def test_custom_request_id(client: AsyncClient):
-    """Test that custom request ID is preserved."""
-    custom_id = "my-custom-request-id"
-    response = await client.get(
-        "/health",
-        headers={"X-Request-ID": custom_id},
+async def test_cors_allows_only_the_configured_origins(client):
+    allowed = await client.get("/health", headers={"Origin": "http://localhost:3000"})
+    other = await client.get("/health", headers={"Origin": "http://evil.example"})
+    assert allowed.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert "access-control-allow-origin" not in other.headers
+
+
+# =============================================================================
+# SCAN SUBMISSION
+# =============================================================================
+
+async def test_submit_scan(client):
+    response = await client.post(
+        "/api/v1/scan", json={"image_name": "library/nginx", "image_tag": "1.25-alpine"}
     )
-    
-    assert response.headers["X-Request-ID"] == custom_id
+    assert response.status_code == 202
+    assert response.json()["status"] == "pending"
+    assert response.json()["image_name"] == "library/nginx"
+
+
+async def test_same_image_can_be_scanned_twice(client):
+    body = {"image_name": "nginx"}
+    first = await client.post("/api/v1/scan", json=body)
+    second = await client.post("/api/v1/scan", json=body)
+    assert first.json()["id"] != second.json()["id"]
+
+
+@pytest.mark.parametrize("body", [
+    {"image_name": ""},
+    {"image_name": "--input=/etc/passwd"},
+    {"image_name": "-h"},
+    {"image_name": "nginx --debug"},
+    {"image_name": "nginx;id"},
+    {"image_name": "INVALID--IMAGE"},
+    {"image_name": "nginx", "image_tag": "--debug"},
+    {"image_name": "nginx", "image_tag": "a b"},
+    {"image_name": "nginx", "registry": "--config=/tmp"},
+    {"image_name": "nginx", "registry": "a b"},
+])
+async def test_wrong_image_reference_is_refused(client, body):
+    response = await client.post("/api/v1/scan", json=body)
+    assert response.status_code == 422
+    assert (await client.get("/api/v1/scans")).json()["total"] == 0
+
+
+@pytest.mark.parametrize("registry", ["ghcr.io", "localhost:5000", "registry"])
+async def test_registry_with_and_without_port(client, registry):
+    response = await client.post(
+        "/api/v1/scan", json={"image_name": "team/app", "registry": registry}
+    )
+    assert response.status_code == 202
+
+
+# =============================================================================
+# READ, FILTER, DELETE
+# =============================================================================
+
+async def test_list_scans_pages(client, add_scan):
+    for i in range(5):
+        await add_scan(image_name=f"image{i}")
+    data = (await client.get("/api/v1/scans?page=2&page_size=3")).json()
+    assert (data["total"], data["pages"], len(data["items"])) == (5, 2, 2)
+
+
+async def test_list_scans_filters(client, add_scan):
+    await add_scan(image_name="nginx", status=ScanStatus.completed)
+    await add_scan(image_name="redis", status=ScanStatus.failed)
+    by_status = (await client.get("/api/v1/scans?status=failed")).json()
+    by_name = (await client.get("/api/v1/scans?image_name=ngi")).json()
+    assert [s["image_name"] for s in by_status["items"]] == ["redis"]
+    assert [s["image_name"] for s in by_name["items"]] == ["nginx"]
+
+
+async def test_unknown_status_filter_is_refused(client):
+    assert (await client.get("/api/v1/scans?status=nope")).status_code == 422
+
+
+async def test_get_scan(client, add_scan):
+    scan = await add_scan(raw_report={"Results": []}, risk_score=150)
+    data = (await client.get(f"/api/v1/scans/{scan.id}")).json()
+    assert data["risk_score"] == 150
+    assert data["raw_report"] == {"Results": []}
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+async def test_missing_and_wrong_scan_id(client, method):
+    assert (await client.request(method, f"/api/v1/scans/{uuid4()}")).status_code == 404
+    assert (await client.request(method, "/api/v1/scans/not-an-id")).status_code == 422
+
+
+async def test_delete_scan_and_its_audit_log(client, add_scan, session_factory):
+    scan = await add_scan()
+    async with session_factory() as session:
+        session.add(ScanAuditLog(scan_id=scan.id, new_status=ScanStatus.pending))
+        await session.commit()
+
+    assert (await client.delete(f"/api/v1/scans/{scan.id}")).status_code == 200
+    assert (await client.get(f"/api/v1/scans/{scan.id}")).status_code == 404
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count(ScanAuditLog.id))) == 0
+
+
+async def test_dashboard_stats(client, add_scan):
+    done = ScanStatus.completed
+    await add_scan(status=done, is_compliant=True)
+    await add_scan(
+        status=done, critical_count=1, total_vulnerabilities=4, fixable_count=1, risk_score=100
+    )
+    await add_scan(status=ScanStatus.failed)
+    await add_scan(status=ScanStatus.pending)
+
+    data = (await client.get("/api/v1/dashboard/stats")).json()
+    assert data["total_scans"] == 4
+    assert data["completed_scans"] == 2
+    assert data["failed_scans"] == 1
+    assert data["active_scans"] == 1
+    assert data["compliant_count"] == 1
+    assert data["non_compliant_count"] == 1
+    assert data["critical_count"] == 1
+    assert data["fixable_percentage"] == 25.0
+
+
+# =============================================================================
+# UPLOAD
+# =============================================================================
+
+async def test_upload_is_not_left_for_the_worker(client, uploads):
+    folder, jobs = uploads
+    response = await client.post(
+        "/api/v1/scan/upload", files={"file": ("app.tar", tar_bytes())}
+    )
+    assert response.status_code == 202
+    # The worker takes every "pending" scan and would fail to pull this one
+    assert (await client.get("/api/v1/scans?status=pending")).json()["total"] == 0
+    assert Path(jobs[0]["file_path"]).read_bytes() == tar_bytes()
+
+
+@pytest.mark.parametrize("name", ["../../escape.tar", "/tmp/escape.tar", "..\\escape.tar", "--x.tar"])
+async def test_upload_file_name_does_not_choose_the_path(client, uploads, name):
+    folder, jobs = uploads
+    await client.post("/api/v1/scan/upload", files={"file": (name, tar_bytes())})
+    saved = Path(jobs[0]["file_path"])
+    assert saved.name == "image.tar"
+    assert saved.parent.parent == folder
+
+
+@pytest.mark.parametrize("name, content, kind", [
+    ("app.zip", b"x", "tarball"),
+    ("app.tar", b"not a tar file", "tarball"),
+    ("app.tar", b"", "tarball"),
+    ("app.tar", b"x", "other"),
+    ("notes.txt", b"FROM alpine", "dockerfile"),
+])
+async def test_wrong_upload_is_refused_and_removed(client, uploads, name, content, kind):
+    folder, jobs = uploads
+    response = await client.post(
+        "/api/v1/scan/upload", files={"file": (name, content)}, data={"type": kind}
+    )
+    assert response.status_code == 400
+    assert jobs == []
+    assert list(folder.iterdir()) == []
+
+
+async def test_too_large_upload_is_refused_and_removed(client, uploads, monkeypatch):
+    folder, jobs = uploads
+    monkeypatch.setattr(upload, "MAX_DOCKERFILE_SIZE", 10)
+    response = await client.post(
+        "/api/v1/scan/upload",
+        files={"file": ("Dockerfile", b"FROM alpine:3.10")},
+        data={"type": "dockerfile"},
+    )
+    assert response.status_code == 413
+    assert list(folder.iterdir()) == []

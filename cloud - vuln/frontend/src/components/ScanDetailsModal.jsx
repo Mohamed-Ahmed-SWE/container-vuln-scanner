@@ -230,10 +230,24 @@ const ScanDetailsModal = ({ scan, onClose }) => {
             });
           });
         }
+        // A Dockerfile report has misconfigurations instead of CVEs
+        (result.Misconfigurations || []).forEach(issue => {
+          allVulns.push({
+            VulnerabilityID: issue.ID,
+            PkgName: result.Target,
+            PkgType: result.Type,
+            Severity: issue.Severity,
+            Title: issue.Title,
+            Description: [issue.Message, issue.Description].filter(Boolean).join(' '),
+            FixedVersion: issue.Resolution,
+            InstalledVersion: '-',
+            References: issue.References,
+          });
+        });
       });
       // Sort by severity
       const severityOrder = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, UNKNOWN: 4 };
-      allVulns.sort((a, b) => (severityOrder[a.Severity] || 5) - (severityOrder[b.Severity] || 5));
+      allVulns.sort((a, b) => (severityOrder[a.Severity] ?? 5) - (severityOrder[b.Severity] ?? 5));
       setVulnerabilities(allVulns);
       setFilteredVulns(allVulns);
     }

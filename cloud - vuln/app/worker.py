@@ -212,6 +212,8 @@ async def run_trivy_scan(
         # This ensures scans work even on fresh installations
         # Quiet mode - only output results
         "--quiet",
+        # Everything after "--" is a name, never an option
+        "--",
         image_reference,
     ]
     
@@ -435,6 +437,27 @@ def calculate_risk_metrics(
                 "published_date": vuln.get("PublishedDate"),
             })
     
+        # A Dockerfile report has misconfigurations instead of CVEs
+        for issue in result.get("Misconfigurations") or []:
+            if issue.get("Status") == "PASS":
+                continue
+            metrics.total_vulnerabilities += 1
+            severity = issue.get("Severity", "UNKNOWN").upper()
+            if severity == "CRITICAL":
+                metrics.critical_count += 1
+            elif severity == "HIGH":
+                metrics.high_count += 1
+            elif severity == "MEDIUM":
+                metrics.medium_count += 1
+            elif severity == "LOW":
+                metrics.low_count += 1
+            else:
+                metrics.unknown_count += 1
+            if issue.get("Resolution"):
+                metrics.fixable_count += 1
+            else:
+                metrics.unfixable_count += 1
+    
     # Calculate risk score using weighted formula
     metrics.risk_score = (
         (metrics.critical_count * config.weight_critical) +
@@ -503,17 +526,13 @@ async def fetch_pending_scan(session: AsyncSession) -> VulnerabilityScan | None:
     """
     Fetch a single pending scan for processing.
     
-    Uses SELECT ... FOR UPDATE SKIP LOCKED pattern for safe concurrent access.
-    This ensures only one worker processes each scan, even with multiple workers.
+    This only finds the scan. process_scan_job() claims it with a row lock.
     """
-    # Note: FOR UPDATE SKIP LOCKED requires PostgreSQL
-    # For SQLite (testing), we fall back to simple select
     stmt = (
         select(VulnerabilityScan)
         .where(VulnerabilityScan.status == ScanStatus.pending)
         .order_by(VulnerabilityScan.created_at)
         .limit(1)
-        # PostgreSQL-specific: .with_for_update(skip_locked=True)
     )
     
     result = await session.execute(stmt)
@@ -639,204 +658,6 @@ async def log_audit_transition(
 # WORKER CORE - Single Scan Processing
 # =============================================================================
 
-async def process_single_scan(
-    scan: VulnerabilityScan,
-    config: WorkerConfig,
-) -> None:
-    """
-    Process a single vulnerability scan end-to-end.
-    
-    State Machine:
-        PENDING -> PULLING -> SCANNING -> PARSING -> COMPLETED
-                     |           |           |
-                     v           v           v
-                   FAILED     FAILED      FAILED
-    
-    This function handles all state transitions and error handling.
-    It NEVER raises exceptions - all errors are captured and saved to DB.
-    """
-    scan_id = scan.id
-    image_ref = f"{scan.registry}/{scan.image_name}:{scan.image_tag}"
-    if scan.registry == "docker.io":
-        image_ref = f"{scan.image_name}:{scan.image_tag}"
-    
-    # Create logger with scan context
-    log = ScanLogAdapter(logger, {"scan_id": str(scan_id)[:8]})
-    
-    log.info(f"Starting scan for image: {image_ref}")
-    
-    timing = ScanTiming(total_start=time.time())
-    temp_dir = None
-    
-    try:
-        async with get_db_session() as session:
-            # Transition: PENDING -> PULLING
-            timing.pull_start = time.time()
-            await update_scan_status(
-                session, scan_id, ScanStatus.pulling,
-                started_at=datetime.now(timezone.utc),
-            )
-            await log_audit_transition(
-                session, scan_id,
-                ScanStatus.pending, ScanStatus.pulling,
-                message="Starting image pull",
-                worker_id=config.worker_id,
-            )
-            log.info("Status: PULLING")
-            timing.pull_end = time.time()
-            
-            # Transition: PULLING -> SCANNING
-            timing.scan_start = time.time()
-            await update_scan_status(session, scan_id, ScanStatus.scanning)
-            await log_audit_transition(
-                session, scan_id,
-                ScanStatus.pulling, ScanStatus.scanning,
-                message="Starting vulnerability scan",
-                worker_id=config.worker_id,
-            )
-            log.info("Status: SCANNING")
-            
-            # Create temporary directory for Trivy output
-            temp_dir = tempfile.mkdtemp(prefix="trivy_scan_")
-            output_path = Path(temp_dir) / "result.json"
-            
-            # Run Trivy scan (this is the potentially long-running operation)
-            # Now uses async subprocess for non-blocking execution
-            try:
-                raw_report = await run_trivy_scan(
-                    image_reference=image_ref,
-                    output_path=output_path,
-                    config=config,
-                    log=log,
-                )
-            except ScanTimeoutException as e:
-                e.scan_id = str(scan_id)
-                raise
-            
-            timing.scan_end = time.time()
-            
-            # Transition: SCANNING -> PARSING
-            timing.parse_start = time.time()
-            await update_scan_status(session, scan_id, ScanStatus.parsing)
-            await log_audit_transition(
-                session, scan_id,
-                ScanStatus.scanning, ScanStatus.parsing,
-                message="Parsing scan results",
-                worker_id=config.worker_id,
-            )
-            log.info("Status: PARSING")
-            
-            # Calculate risk metrics
-            metrics = calculate_risk_metrics(raw_report, config)
-            timing.parse_end = time.time()
-            
-            log.info(
-                f"Scan complete: "
-                f"vulns={metrics.total_vulnerabilities}, "
-                f"critical={metrics.critical_count}, "
-                f"high={metrics.high_count}, "
-                f"risk_score={metrics.risk_score}, "
-                f"fixable={metrics.fixable_count}"
-            )
-            
-            # Extract image digest if available
-            image_digest = None
-            if raw_report.get("Metadata", {}).get("RepoDigests"):
-                image_digest = raw_report["Metadata"]["RepoDigests"][0]
-            
-            # Get Trivy version
-            trivy_version = raw_report.get("SchemaVersion", "unknown")
-            
-            # Save results and transition: PARSING -> COMPLETED
-            await save_scan_results(
-                session=session,
-                scan_id=scan_id,
-                raw_report=raw_report,
-                metrics=metrics,
-                timing=timing,
-                worker_id=config.worker_id,
-                trivy_version=str(trivy_version),
-                image_digest=image_digest,
-            )
-            
-            await log_audit_transition(
-                session, scan_id,
-                ScanStatus.parsing, ScanStatus.completed,
-                message=f"Scan completed: {metrics.total_vulnerabilities} vulnerabilities found",
-                audit_data={
-                    "risk_score": metrics.risk_score,
-                    "duration_seconds": timing.total_duration,
-                },
-                worker_id=config.worker_id,
-            )
-            
-            log.info(
-                f"Scan COMPLETED in {timing.total_duration}s - "
-                f"Risk Score: {metrics.risk_score}"
-            )
-    
-    except ScanTimeoutException as e:
-        log.error(f"Scan FAILED: Timeout after {e.timeout_seconds}s")
-        await _handle_scan_failure(
-            scan_id=scan_id,
-            error_message=f"Scan timed out after {e.timeout_seconds} seconds",
-            error_code="TIMEOUT",
-            config=config,
-            log=log,
-        )
-    
-    except ImageNotFoundException as e:
-        log.error(f"Scan FAILED: Image not found - {e.image_name}")
-        await _handle_scan_failure(
-            scan_id=scan_id,
-            error_message=str(e.message),
-            error_code="IMAGE_NOT_FOUND",
-            config=config,
-            log=log,
-            increment_retry=False,  # Don't retry - permanent failure
-        )
-    
-    except ImagePullException as e:
-        log.error(f"Scan FAILED: Pull error - {e.message}")
-        await _handle_scan_failure(
-            scan_id=scan_id,
-            error_message=str(e.message),
-            error_code="PULL_FAILED",
-            config=config,
-            log=log,
-        )
-    
-    except TrivyExecutionException as e:
-        log.error(f"Scan FAILED: Trivy error - {e.message}")
-        await _handle_scan_failure(
-            scan_id=scan_id,
-            error_message=str(e.message),
-            error_code="TRIVY_ERROR",
-            config=config,
-            log=log,
-        )
-    
-    except Exception as e:
-        # Catch-all for unexpected errors
-        log.exception(f"Scan FAILED: Unexpected error - {type(e).__name__}: {e}")
-        await _handle_scan_failure(
-            scan_id=scan_id,
-            error_message=f"Unexpected error: {type(e).__name__}: {str(e)[:500]}",
-            error_code="INTERNAL_ERROR",
-            config=config,
-            log=log,
-        )
-    
-    finally:
-        # Cleanup temporary files
-        if temp_dir and os.path.exists(temp_dir):
-            try:
-                import shutil
-                shutil.rmtree(temp_dir)
-            except Exception as e:
-                log.warning(f"Failed to cleanup temp dir: {e}")
-
-
 async def process_single_scan_by_id(
     scan_data: dict,
     config: WorkerConfig,
@@ -943,10 +764,11 @@ async def process_single_scan_by_id(
             # Extract image digest if available
             image_digest = None
             if raw_report.get("Metadata", {}).get("RepoDigests"):
-                image_digest = raw_report["Metadata"]["RepoDigests"][0]
+                # "alpine@sha256:..." -> "sha256:..."
+                image_digest = raw_report["Metadata"]["RepoDigests"][0].split("@")[-1]
             
             # Get Trivy version
-            trivy_version = raw_report.get("SchemaVersion", "unknown")
+            trivy_version = raw_report.get("Trivy", {}).get("Version", "unknown")
             
             # Save results and transition: PARSING -> COMPLETED
             await save_scan_results(
@@ -1147,7 +969,9 @@ class ScanWorker:
                     self.current_scan_id = scan.id
                     consecutive_errors = 0  # Reset on successful DB access
                     
-                    await process_single_scan(scan, self.config)
+                    # Claims the scan with a row lock, so two workers never
+                    # process the same scan
+                    await process_scan_job(scan.id, self.config)
                     
                     self.current_scan_id = None
                 else:
@@ -1177,7 +1001,10 @@ class ScanWorker:
 # PUBLIC API - For importing from services.py
 # =============================================================================
 
-async def process_scan_job(scan_id: UUID) -> None:
+async def process_scan_job(
+    scan_id: UUID,
+    config: WorkerConfig | None = None,
+) -> None:
     """
     Process a specific scan job (called from background task).
     
@@ -1192,16 +1019,14 @@ async def process_scan_job(scan_id: UUID) -> None:
     The SKIP LOCKED option means if another worker has already locked
     this scan, we simply skip it (return early) instead of waiting.
     """
-    logger.info(f"Background task received scan job: {scan_id}")
+    logger.info(f"Received scan job: {scan_id}")
     
-    config = WorkerConfig()
+    config = config or WorkerConfig()
     
     try:
         # Atomically check and claim the scan using FOR UPDATE SKIP LOCKED
         # This ensures only one worker processes this scan
         async with get_db_session() as session:
-            from sqlalchemy import select
-            
             # Use FOR UPDATE SKIP LOCKED to atomically claim the scan
             # This prevents race conditions with concurrent workers
             stmt = (
@@ -1241,7 +1066,7 @@ async def process_scan_job(scan_id: UUID) -> None:
             }
         
         # Now process the scan outside the session context
-        # process_single_scan creates its own sessions as needed
+        # process_single_scan_by_id creates its own sessions as needed
         await process_single_scan_by_id(scan_data, config)
         
     except Exception as e:

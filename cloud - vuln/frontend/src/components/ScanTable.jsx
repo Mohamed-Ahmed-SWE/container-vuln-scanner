@@ -3,7 +3,6 @@ import {
   ChevronDown,
   ChevronRight,
   RefreshCw,
-  ExternalLink,
   Clock,
   AlertCircle,
   CheckCircle,
@@ -260,6 +259,8 @@ const ScanRow = ({ scan, isExpanded, onToggle, onRescan, onViewDetails, onDelete
   };
 
   const isScanning = ['pending', 'pulling', 'scanning', 'parsing'].includes(scan.status?.toLowerCase());
+  // An uploaded file is deleted after its scan and is in no registry
+  const isUpload = scan.registry === 'local';
 
   return (
     <>
@@ -306,12 +307,16 @@ const ScanRow = ({ scan, isExpanded, onToggle, onRescan, onViewDetails, onDelete
 
         {/* Findings */}
         <td className="px-4 py-3">
-          <SeverityCounts 
-            critical={scan.critical_count}
-            high={scan.high_count}
-            medium={scan.medium_count}
-            low={scan.low_count}
-          />
+          {scan.status === 'completed' ? (
+            <SeverityCounts 
+              critical={scan.critical_count}
+              high={scan.high_count}
+              medium={scan.medium_count}
+              low={scan.low_count}
+            />
+          ) : (
+            <span className="text-xs text-slate-500">-</span>
+          )}
         </td>
 
         {/* Actions */}
@@ -319,23 +324,15 @@ const ScanRow = ({ scan, isExpanded, onToggle, onRescan, onViewDetails, onDelete
           <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
             <button
               onClick={() => onRescan(scan)}
-              disabled={isScanning}
+              disabled={isScanning || isUpload}
               className={`
                 btn-icon
-                ${isScanning ? 'opacity-50 cursor-not-allowed' : ''}
+                ${isScanning || isUpload ? 'opacity-50 cursor-not-allowed' : ''}
               `}
-              title="Rescan"
+              title={isUpload ? 'Upload the file again to rescan it' : 'Rescan'}
             >
               <RefreshCw className={`w-4 h-4 ${isScanning ? 'animate-spin' : ''}`} />
             </button>
-            <a
-              href={`/scan/${scan.id}`}
-              className="btn-icon"
-              title="View Details"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <ExternalLink className="w-4 h-4" />
-            </a>
             <button
               onClick={(e) => {
                 e.stopPropagation();

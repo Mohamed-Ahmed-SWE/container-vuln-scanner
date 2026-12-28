@@ -227,7 +227,7 @@ CREATE TABLE IF NOT EXISTS scan_audit_logs (
     
     -- Context
     message                 TEXT,
-    metadata                JSONB,
+    audit_data              JSONB,
     
     -- Actor
     triggered_by            VARCHAR(128),

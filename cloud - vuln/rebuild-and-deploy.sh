@@ -45,10 +45,12 @@ echo -e "\n${YELLOW}[3/6] Applying database migration...${NC}"
 # Check if postgres is running
 if kubectl get pod postgres-0 -n vulnscan &>/dev/null; then
     # Copy and run migration
-    kubectl cp migrations/002_remove_idempotency_unique_constraint.sql vulnscan/postgres-0:/tmp/ 2>/dev/null || true
-    kubectl exec -n vulnscan postgres-0 -- psql -U scanner -d vulnscan -f /tmp/002_remove_idempotency_unique_constraint.sql 2>/dev/null || {
-        echo "Migration may already be applied"
-    }
+    for migration in 002_remove_idempotency_unique_constraint.sql 003_rename_audit_metadata.sql; do
+        kubectl cp "migrations/$migration" vulnscan/postgres-0:/tmp/ 2>/dev/null || true
+        kubectl exec -n vulnscan postgres-0 -- psql -U scanner -d vulnscan -f "/tmp/$migration" 2>/dev/null || {
+            echo "Migration may already be applied"
+        }
+    done
     echo -e "${GREEN}✓ Migration applied${NC}"
 else
     echo -e "${YELLOW}⚠ PostgreSQL pod not found, skipping migration${NC}"

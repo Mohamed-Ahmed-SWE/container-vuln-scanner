@@ -10,7 +10,8 @@ This directory contains the Kubernetes manifests for deploying the Container Vul
 | `postgres.yaml` | PostgreSQL StatefulSet with PVC |
 | `api.yaml` | FastAPI Deployment, Service, HPA, PDB |
 | `worker.yaml` | Trivy Worker Deployment with cache volume |
-| `ingress.yaml` | Ingress with TLS and rate limiting |
+| `frontend.yaml` | React + Nginx Deployment, Service, Nginx config |
+| `ingress.yaml` | Ingress (HTTP only, no TLS) |
 | `argocd-app.yaml` | ArgoCD Application and AppProject |
 
 ## Deployment Order
@@ -31,7 +32,10 @@ kubectl apply -f api.yaml
 # 5. Deploy Worker
 kubectl apply -f worker.yaml
 
-# 6. Deploy Ingress (optional)
+# 6. Deploy Frontend
+kubectl apply -f frontend.yaml
+
+# 7. Deploy Ingress (optional)
 kubectl apply -f ingress.yaml
 ```
 
@@ -74,9 +78,3 @@ Update `ingress.yaml`:
 - **API**: Automatically scales 2-10 replicas based on CPU/memory
 - **Worker**: Scales 1-5 replicas based on CPU/memory
 - **PostgreSQL**: Single replica (use managed DB for HA)
-
-## Monitoring
-
-All pods expose Prometheus metrics:
-- API: `:8000/metrics`
-- PostgreSQL: `:9187/metrics` (with postgres_exporter sidecar)

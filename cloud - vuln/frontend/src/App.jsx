@@ -23,12 +23,22 @@ import ImageUploader from './components/ImageUploader';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
+// FastAPI sends a text for its own errors and a list for wrong input
+const errorText = (error, fallback) => {
+  if (Array.isArray(error.detail)) {
+    return error.detail
+      .map((e) => `Invalid ${String(e.loc?.[e.loc.length - 1] || 'input').replace('_', ' ')}`)
+      .join(', ');
+  }
+  return error.detail || error.message || fallback;
+};
+
 // Toast notification component
-const Toast = ({ message, type, onClose }) => {
+const Toast = ({ id, message, type, onClose }) => {
   useEffect(() => {
-    const timer = setTimeout(onClose, 5000);
+    const timer = setTimeout(() => onClose(id), 5000);
     return () => clearTimeout(timer);
-  }, [onClose]);
+  }, [id, onClose]);
 
   const styles = {
     success: 'bg-neon-green/10 border-neon-green/30 text-neon-green',
@@ -46,7 +56,7 @@ const Toast = ({ message, type, onClose }) => {
     <div className={`flex items-center gap-3 px-4 py-3 rounded-lg border ${styles[type]} animate-slide-in`}>
       {icons[type]}
       <span className="text-sm font-medium">{message}</span>
-      <button onClick={onClose} className="ml-auto hover:opacity-70">
+      <button onClick={() => onClose(id)} className="ml-auto hover:opacity-70">
         <X className="w-4 h-4" />
       </button>
     </div>
@@ -73,6 +83,9 @@ function App() {
   const [showUploader, setShowUploader] = useState(false);
   
   const inputRef = useRef(null);
+  // The latest scans for fetchStats. As a dependency they restarted the
+  // polling after every answer, so the page called the API without a pause.
+  const scansRef = useRef([]);
 
   // Toast helper
   const addToast = useCallback((message, type = 'info') => {
@@ -88,23 +101,16 @@ function App() {
   const parseImageRef = (input) => {
     const trimmed = input.trim();
     
-    // Pattern: [registry/][namespace/]image[:tag][@digest]
+    // Pattern: [registry/][namespace/]image[:tag]
     let registry = 'docker.io';
     let imageName = trimmed;
     let tag = 'latest';
 
-    // Check for digest
-    if (imageName.includes('@')) {
-      const [img, digest] = imageName.split('@');
-      imageName = img;
-      // Handle digest separately if needed
-    }
-
-    // Check for tag
-    if (imageName.includes(':')) {
-      const parts = imageName.split(':');
-      tag = parts.pop();
-      imageName = parts.join(':');
+    // Check for tag (a ":" before the last "/" is a registry port, not a tag)
+    const colon = imageName.lastIndexOf(':');
+    if (colon > imageName.lastIndexOf('/')) {
+      tag = imageName.slice(colon + 1);
+      imageName = imageName.slice(0, colon);
     }
 
     // Check for registry (contains . or :port or is localhost)
@@ -132,7 +138,8 @@ function App() {
         throw new Error('Invalid response format');
       }
       const data = await response.json();
-      setScans(data.items || []);
+      scansRef.current = data.items || [];
+      setScans(scansRef.current);
       setConnected(true);
     } catch (err) {
       console.error('Failed to fetch scans:', err);
@@ -164,6 +171,7 @@ function App() {
     } catch (err) {
       console.error('Failed to fetch stats:', err);
       // Calculate from scans as fallback
+      const scans = scansRef.current;
       if (scans.length > 0) {
         setStats({
           totalScans: scans.length,
@@ -180,12 +188,18 @@ function App() {
         });
       }
     }
-  }, [scans]);
+  }, []);
 
   // Submit scan
   const handleScanSubmit = async (e) => {
     e?.preventDefault();
     if (!targetImage.trim()) return;
+
+    // Scanning "latest" instead of the asked digest would show a wrong result
+    if (targetImage.includes('@')) {
+      addToast('Image digests are not supported, use a tag', 'error');
+      return;
+    }
 
     const { registry, imageName, tag } = parseImageRef(targetImage);
 
@@ -206,7 +220,7 @@ function App() {
         if (contentType && contentType.includes('application/json')) {
           try {
             const error = await response.json();
-            errorMsg = error.detail || error.message || errorMsg;
+            errorMsg = errorText(error, errorMsg);
           } catch {}
         } else {
           errorMsg = `Server error: ${response.status} ${response.statusText}`;
@@ -243,7 +257,7 @@ function App() {
         if (contentType && contentType.includes('application/json')) {
           try {
             const error = await response.json();
-            errorMsg = error.detail || error.message || errorMsg;
+            errorMsg = errorText(error, errorMsg);
           } catch {}
         } else {
           errorMsg = `Server error: ${response.status} ${response.statusText}`;
@@ -269,7 +283,7 @@ function App() {
           if (contentType && contentType.includes('application/json')) {
             try {
               const error = await response.json();
-              errorMsg = error.detail || error.message || errorMsg;
+              errorMsg = errorText(error, errorMsg);
             } catch {}
           } else {
             errorMsg = `Server error: ${response.status} ${response.statusText}`;
@@ -299,7 +313,7 @@ function App() {
         if (contentType && contentType.includes('application/json')) {
           try {
             const error = await response.json();
-            errorMsg = error.detail || error.message || errorMsg;
+            errorMsg = errorText(error, errorMsg);
           } catch {}
         } else {
           errorMsg = `Server error: ${response.status} ${response.statusText}`;
@@ -402,7 +416,7 @@ function App() {
       <div className="bg-cyber-dark border-b border-cyber-gray">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
           <form onSubmit={handleScanSubmit} className="flex items-center gap-4">
-            <div className="flex-1 flex items-center gap-2 bg-cyber-black border border-cyber-gray rounded-lg px-4 py-2 focus-within:border-neon-blue transition-colors">
+            <div className="flex-1 min-w-0 flex items-center gap-2 bg-cyber-black border border-cyber-gray rounded-lg px-4 py-2 focus-within:border-neon-blue transition-colors">
               <Terminal className="w-4 h-4 text-neon-green" />
               <span className="text-neon-green font-mono text-sm">❯</span>
               <span className="text-slate-500 font-mono text-sm">scan</span>
@@ -412,7 +426,7 @@ function App() {
                 value={targetImage}
                 onChange={(e) => setTargetImage(e.target.value)}
                 placeholder="nginx:latest or gcr.io/project/image:tag"
-                className="flex-1 bg-transparent text-white font-mono text-sm placeholder-slate-600 focus:outline-none"
+                className="flex-1 min-w-0 bg-transparent text-white font-mono text-sm placeholder-slate-600 focus:outline-none"
               />
               <kbd className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 text-xs text-slate-500 bg-cyber-gray rounded">
                 <span className="text-xs">⌘</span>K
@@ -438,7 +452,7 @@ function App() {
           </form>
 
           {/* Quick suggestions */}
-          <div className="flex items-center gap-2 mt-3">
+          <div className="flex flex-wrap items-center gap-2 mt-3">
             <span className="text-xs text-slate-500">Quick scan:</span>
             {suggestions.map((img) => (
               <button
@@ -472,6 +486,7 @@ function App() {
                 <button
                   onClick={() => { fetchScans(); fetchStats(); }}
                   className="p-1.5 text-slate-400 hover:text-white hover:bg-cyber-gray rounded transition-colors"
+                  title="Refresh"
                 >
                   <RefreshCw className="w-4 h-4" />
                 </button>
@@ -547,7 +562,8 @@ function App() {
             key={toast.id}
             message={toast.message}
             type={toast.type}
-            onClose={() => removeToast(toast.id)}
+            id={toast.id}
+            onClose={removeToast}
           />
         ))}
       </div>
