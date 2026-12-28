@@ -486,6 +486,7 @@ function App() {
                 <button
                   onClick={() => { fetchScans(); fetchStats(); }}
                   className="p-1.5 text-slate-400 hover:text-white hover:bg-cyber-gray rounded transition-colors"
+                  title="Refresh"
                 >
                   <RefreshCw className="w-4 h-4" />
                 </button>
