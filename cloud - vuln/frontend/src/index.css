@@ -441,3 +441,11 @@
   box-shadow: 0 0 20px rgba(59, 130, 246, 0.5);
   transition: box-shadow 0.3s ease-out;
 }
+
+/* Stop the animations for people who turned them off in their system */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
