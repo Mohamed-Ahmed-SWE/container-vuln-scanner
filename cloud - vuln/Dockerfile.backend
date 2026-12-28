@@ -22,38 +22,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR ${APP_HOME}
 
 # =============================================================================
-# Stage 1: System Dependencies + Trivy Installation
+# Stage 1: Trivy
 # =============================================================================
 
 FROM base AS dependencies
 
-# Install system dependencies required for:
-# - wget, gnupg, lsb-release: Adding Aqua Security repo
-# - curl: Health checks
-# - git: Some pip packages may need git
-# - libpq-dev, gcc: PostgreSQL driver compilation
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget \
-    gnupg \
-    lsb-release \
-    curl \
-    git \
-    libpq-dev \
-    gcc \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Trivy from Aqua Security official repository
-# https://aquasecurity.github.io/trivy/latest/getting-started/installation/
-RUN wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | gpg --dearmor -o /usr/share/keyrings/trivy.gpg \
-    && echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" | tee /etc/apt/sources.list.d/trivy.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends trivy \
-    && rm -rf /var/lib/apt/lists/*
+# One fixed version from the official image. Version 0.69.4 was a compromised
+# release, so "latest" is not used here. Change the version on purpose.
+COPY --from=ghcr.io/aquasecurity/trivy:0.77.0 /usr/local/bin/trivy /usr/bin/trivy
 
 # Pre-download Trivy vulnerability database (optional but recommended)
 # This speeds up first scan significantly
-RUN trivy image --download-db-only || true
+# (30 minutes: the default of 5 is too short for a slow connection)
+RUN trivy image --download-db-only --no-progress --timeout 30m || true
 
 # =============================================================================
 # Stage 2: Python Dependencies
@@ -97,7 +78,7 @@ EXPOSE 8000
 
 # Health check for API service
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8000/health || exit 1
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
 
 # No strict entrypoint - allows flexible command override
 # API:    uvicorn app.main:app --host 0.0.0.0 --port 8000

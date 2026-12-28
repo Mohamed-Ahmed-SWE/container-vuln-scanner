@@ -11,7 +11,7 @@
 # =============================================================================
 # Stage 1: Build
 # =============================================================================
-FROM node:18-alpine AS builder
+FROM node:22-alpine AS builder
 
 # Set working directory
 WORKDIR /app
@@ -75,6 +75,9 @@ server {
         expires 1y;
         add_header Cache-Control "public, immutable";
     }
+    
+    # Image uploads can be up to 2 GB (nginx allows only 1 MB by default)
+    client_max_body_size 2g;
     
     # API proxy (for development/same-origin requests)
     location /api/ {
