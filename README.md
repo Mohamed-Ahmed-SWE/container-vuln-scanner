@@ -16,6 +16,8 @@ University Cloud course project. This is a fork of [Light-Of-Moon/container-vuln
 
 ## Demo
 
+https://github.com/user-attachments/assets/e6d32402-da7d-44af-b7eb-852b683a9abf
+
 [Watch the demo video](docs/demo.mp4) (55 seconds, captions, no sound).
 
 ## Features
