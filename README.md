@@ -14,6 +14,10 @@ University Cloud course project. This is a fork of [Light-Of-Moon/container-vuln
 | --- | --- |
 | ![Only critical vulnerabilities](docs/screenshots/filter.png) | ![Upload window](docs/screenshots/upload.png) |
 
+## Demo
+
+[Watch the demo video](docs/demo.mp4) (55 seconds, captions, no sound).
+
 ## Features
 
 - Scan an image from Docker Hub or another public registry by its name.
@@ -108,6 +112,22 @@ The files are in [`cloud - vuln/k8s`](cloud%20-%20vuln/k8s/README.md), and the s
 - There is no login. Anybody who can open the app can see, add and delete scans, so Docker Compose opens it on your own computer only. Do not put it on the internet as it is.
 - Images from private registries are not supported: there is no place to enter registry credentials.
 - If the API stops while it scans an uploaded file, that scan stays in the "scanning" state.
+
+## Team
+
+- Mohamed Ahmed
+- Mohamed Salah
+- Mohamed Tarek
+- Ahmed Mohamed El-Asmar
+
+## What I fixed in this fork
+
+- **First start:** a new database now gets all its tables, so scans are saved and finished. The table types were not created before.
+- **Input checks:** a wrong image name, file name or scan id now gets a clear message. A name can no longer pass options to Trivy or write outside the upload folder.
+- **Several workers:** each scan now runs once. Workers lock a scan before they start it.
+- **Dockerfile check:** the problems Trivy finds are now counted in the score. A file with problems was shown as clean.
+- **Dashboard:** it now asks for updates every few seconds, not all the time. The most serious problems come first, and it fits a phone screen.
+- **Packages and tests:** I updated packages with known vulnerabilities, and the 55 tests pass.
 
 ## Licence
 
