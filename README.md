@@ -107,6 +107,22 @@ docker run --rm -v "$PWD:/app" -w /app python:3.11-slim sh -c "pip install -q -r
 
 The files are in [`cloud - vuln/k8s`](cloud%20-%20vuln/k8s/README.md), and the steps are in [QUICK_START.md](cloud%20-%20vuln/QUICK_START.md) and [ARGOCD_SETUP.md](cloud%20-%20vuln/ARGOCD_SETUP.md). Change the example passwords in the files first.
 
+## AWS deployment (EKS)
+
+We ran the project on AWS during the course. That service is closed now, but you can run it on your own AWS account. You need the AWS CLI, `eksctl` and `kubectl`. AWS charges for the cluster while it runs.
+
+Do these steps in the `cloud - vuln` folder:
+
+1. Create a place for the images in ECR, then build the images and push them to it. Do the same for the frontend.
+   ```bash
+   aws ecr create-repository --repository-name vulnscan-backend
+   ```
+2. Create the EKS cluster:
+   ```bash
+   eksctl create cluster --name vulnscan-prod --node-type t3.medium --nodes 2
+   ```
+3. In the `k8s/*.yaml` files, change the images to your ECR addresses. Then apply the files in the order written in the [Kubernetes guide](cloud%20-%20vuln/k8s/README.md).
+
 ## Limits
 
 - There is no login. Anybody who can open the app can see, add and delete scans, so Docker Compose opens it on your own computer only. Do not put it on the internet as it is.
