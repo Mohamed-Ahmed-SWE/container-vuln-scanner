@@ -95,6 +95,9 @@ class ScanRequest(BaseModel):
     registry: Annotated[str, Field(
         default="docker.io",
         max_length=255,
+        # hostname with an optional port; must not start with "-", because
+        # the value becomes part of the Trivy command line
+        pattern=r'^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[0-9]{1,5})?$',
         examples=["docker.io", "gcr.io", "ghcr.io"],
         description="Container registry hostname",
     )]
