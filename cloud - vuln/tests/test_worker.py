@@ -4,17 +4,20 @@ Worker Unit Tests
 Tests for the vulnerability scanner worker module.
 """
 
-import json
+import re
+
 import pytest
-from unittest.mock import Mock, patch, AsyncMock
+from unittest.mock import Mock, AsyncMock
 from pathlib import Path
 
 from app.worker import (
     calculate_risk_metrics,
     extract_cvss_score,
+    run_trivy_scan,
     WorkerConfig,
     RiskMetrics,
 )
+from app.database import Base
 from app.models import ComplianceStatus
 
 
@@ -380,3 +383,48 @@ class TestWorkerConfig:
         assert config.trivy_timeout == 120
         assert config.poll_interval == 10
         assert config.max_retries == 5
+
+
+# =============================================================================
+# TRIVY COMMAND TESTS
+# =============================================================================
+
+async def test_image_reference_is_never_a_trivy_option(monkeypatch, tmp_path, worker_config):
+    """The image reference comes last, after "--", so Trivy reads it as a name."""
+    commands = []
+
+    async def fake_exec(*cmd, **kwargs):
+        commands.append(list(cmd))
+        Path(cmd[cmd.index("--output") + 1]).write_text('{"Results": []}')
+        process = Mock(returncode=0)
+        process.communicate = AsyncMock(return_value=(b"", b""))
+        return process
+
+    monkeypatch.setattr("app.worker.asyncio.create_subprocess_exec", fake_exec)
+    await run_trivy_scan("--debug", tmp_path / "out.json", worker_config, Mock())
+    assert commands[0][-2:] == ["--", "--debug"]
+
+
+def test_dockerfile_misconfigurations_are_counted(worker_config):
+    """A Dockerfile report has no CVEs, but it must not look compliant."""
+    report = {"Results": [{"Misconfigurations": [
+        {"ID": "DS-0010", "Severity": "CRITICAL", "Status": "FAIL", "Resolution": "Don't use sudo"},
+        {"ID": "DS-0026", "Severity": "LOW", "Status": "FAIL"},
+        {"ID": "DS-0001", "Severity": "MEDIUM", "Status": "PASS"},
+    ]}]}
+    metrics = calculate_risk_metrics(report, worker_config)
+    assert (metrics.critical_count, metrics.medium_count, metrics.low_count) == (1, 0, 1)
+    assert metrics.risk_score == 101
+    assert (metrics.fixable_count, metrics.unfixable_count) == (1, 1)
+    assert metrics.is_compliant is False
+
+
+def test_sql_schema_and_models_have_the_same_columns():
+    """Kubernetes creates the tables from the SQL file, Compose from the models."""
+    sql = (Path(__file__).parent.parent / "migrations/001_initial_schema.sql").read_text(
+        encoding="utf-8"
+    )
+    for table in Base.metadata.sorted_tables:
+        body = sql.split(f"CREATE TABLE IF NOT EXISTS {table.name} (")[1].split("\n);")[0]
+        missing = [c.name for c in table.columns if not re.search(rf"^\s*{c.name}\s", body, re.M)]
+        assert missing == [], f"{table.name}: {missing}"
