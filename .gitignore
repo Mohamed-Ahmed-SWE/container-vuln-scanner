@@ -1,0 +1,30 @@
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+argocd-password.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+venv/
+.venv/
+
+# Frontend
+node_modules/
+dist/
+
+# Downloaded tools and image files
+awscliv2.zip
+/cloud - vuln/aws/
+/cloud - vuln/kubectl
+*.tar
+*.tar.gz
+*.tgz
+
+# Editors
+.vscode/
+.idea/
+.DS_Store
