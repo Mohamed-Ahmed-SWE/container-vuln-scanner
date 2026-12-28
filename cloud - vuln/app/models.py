@@ -193,7 +193,7 @@ class VulnerabilityScan(Base):
     # ==========================================================================
     
     status: Mapped[ScanStatus] = mapped_column(
-        Enum(ScanStatus, name='scan_status', create_type=False, native_enum=True),
+        Enum(ScanStatus, name='scan_status'),
         nullable=False,
         default=ScanStatus.pending,
         index=True,
@@ -340,7 +340,7 @@ class VulnerabilityScan(Base):
     )
     
     compliance_status: Mapped[ComplianceStatus] = mapped_column(
-        Enum(ComplianceStatus, name='compliance_status', create_type=False, native_enum=True),
+        Enum(ComplianceStatus, name='compliance_status'),
         nullable=False,
         default=ComplianceStatus.pending_review,
         index=True,
@@ -644,7 +644,7 @@ class VulnerabilityDetail(Base):
     
     # Severity
     severity: Mapped[SeverityLevel] = mapped_column(
-        Enum(SeverityLevel),
+        Enum(SeverityLevel, name='severity_level'),
         nullable=False,
         index=True,
     )
@@ -715,11 +715,11 @@ class ScanAuditLog(Base):
     )
     
     previous_status: Mapped[ScanStatus | None] = mapped_column(
-        Enum(ScanStatus, name='scan_status', create_type=False, native_enum=True),
+        Enum(ScanStatus, name='scan_status'),
         nullable=True
     )
     new_status: Mapped[ScanStatus] = mapped_column(
-        Enum(ScanStatus, name='scan_status', create_type=False, native_enum=True),
+        Enum(ScanStatus, name='scan_status'),
         nullable=False
     )
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
